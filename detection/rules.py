@@ -59,28 +59,54 @@ def extract_head_crop(frame, person_box, margin_ratio=0.10):
     return crop, (head_x1, head_y1, head_x2, head_y2)
 
 
-def extract_driver_chest_crop(frame, car_box):
+def extract_driver_chest_crop(frame, car_box, min_w=100, min_h=90):
     """
     Extracts the estimated driver windshield / chest region from a car box
     to analyze seatbelt presence.
-    Typically front-left or front-center of vehicle.
+    Only extracts when vehicle resolution is high enough to resolve seatbelt straps.
     """
     h, w = frame.shape[:2]
     x1, y1, x2, y2 = car_box
     box_w = x2 - x1
     box_h = y2 - y1
 
-    if box_w <= 0 or box_h <= 0:
+    # Discard distant or blurred vehicles where seatbelt inspection is optically unreliable
+    if box_w < min_w or box_h < min_h:
         return None, (0, 0, 0, 0)
 
-    # Windshield/driver area is typically upper-middle region of the car
-    cx1 = max(0, int(x1 + box_w * 0.15))
-    cx2 = min(w, int(x1 + box_w * 0.85))
-    cy1 = max(0, int(y1 + box_h * 0.15))
-    cy2 = min(h, int(y1 + box_h * 0.65))
+    # Front windshield / driver seat area is typically upper 18% to 58% of the vehicle
+    cx1 = max(0, int(x1 + box_w * 0.18))
+    cx2 = min(w, int(x1 + box_w * 0.82))
+    cy1 = max(0, int(y1 + box_h * 0.18))
+    cy2 = min(h, int(y1 + box_h * 0.58))
+
+    if cx2 <= cx1 or cy2 <= cy1:
+        return None, (0, 0, 0, 0)
 
     crop = frame[cy1:cy2, cx1:cx2]
     return crop, (cx1, cy1, cx2, cy2)
+
+
+def is_driver_visible_in_cabin(car_box, people_boxes):
+    """
+    Checks if a detected person is inside the vehicle's driver cabin.
+    Returns (True, person_box) if a seated person is detected, else (False, None).
+    """
+    cx1, cy1, cx2, cy2 = car_box
+    car_w = cx2 - cx1
+    car_h = cy2 - cy1
+    cabin_y2 = cy1 + int(car_h * 0.65)
+
+    for p_box in people_boxes:
+        px1, py1, px2, py2 = p_box
+        p_cx = (px1 + px2) / 2.0
+        p_cy = (py1 + py2) / 2.0
+
+        # Person centroid inside car horizontal boundaries and upper cabin vertical boundaries
+        if (cx1 <= p_cx <= cx2) and (cy1 <= p_cy <= cabin_y2):
+            return True, p_box
+
+    return False, None
 
 
 def check_phone_near_person(phone_box, person_box, max_dist_ratio=0.35):

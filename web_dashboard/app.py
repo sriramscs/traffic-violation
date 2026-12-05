@@ -13,6 +13,7 @@ import json
 import time
 import threading
 import cv2
+import numpy as np
 import torch
 from flask import Flask, render_template, Response, jsonify, request, send_from_directory
 from ultralytics import YOLO
@@ -46,6 +47,7 @@ detector_instance = None
 evidence_gen = None
 lock = threading.Lock()
 latest_annotated_frame = None
+latest_jpeg_bytes = None
 
 
 def init_pipeline(force_cpu=False):
@@ -68,23 +70,39 @@ def init_pipeline(force_cpu=False):
         plate_reader=ocr,
         tracker_manager=tracker,
         evidence_generator=evidence_gen,
-        min_temporal_votes=3
+        min_temporal_votes=6,
+        device=0 if use_gpu else "cpu"
     )
     print("[*] Pipeline initialized successfully for Dashboard.")
 
 
 def video_worker():
-    global latest_annotated_frame, detector_instance, PIPELINE_STATE
+    global latest_annotated_frame, latest_jpeg_bytes, detector_instance, PIPELINE_STATE
 
     while True:
         video_src = PIPELINE_STATE["current_video"]
         is_cam = str(video_src).isdigit()
         cap_arg = int(video_src) if is_cam else video_src
 
-        # Open capture device (use DirectShow for instant webcam startup on Windows)
+        # Open capture device on Windows: try DirectShow first, verify a frame can be read,
+        # and fall back to default backend (MSMF) if DirectShow fails to open or read.
+        cap = None
         if is_cam:
-            cap = cv2.VideoCapture(cap_arg, cv2.CAP_DSHOW)
-            if not cap.isOpened():
+            for backend in (cv2.CAP_DSHOW, cv2.CAP_ANY):
+                candidate = cv2.VideoCapture(cap_arg) if backend == cv2.CAP_ANY else cv2.VideoCapture(cap_arg, backend)
+                if candidate.isOpened():
+                    ok = False
+                    for _ in range(5):
+                        ret_test, _ = candidate.read()
+                        if ret_test:
+                            ok = True
+                            break
+                        time.sleep(0.05)
+                    if ok:
+                        cap = candidate
+                        break
+                candidate.release()
+            if cap is None:
                 cap = cv2.VideoCapture(cap_arg)
         else:
             cap = cv2.VideoCapture(cap_arg)
@@ -98,60 +116,96 @@ def video_worker():
                         cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 100, 255), 2)
             cv2.putText(standby, "Please select another camera or video source from the dropdown.", (60, 290),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (160, 180, 200), 1)
+            ret, jpeg = cv2.imencode('.jpg', standby, [cv2.IMWRITE_JPEG_QUALITY, 72])
             with lock:
                 latest_annotated_frame = standby
+                if ret:
+                    latest_jpeg_bytes = jpeg.tobytes()
             time.sleep(1.0)
             continue
 
-        print(f"[*] Stream active on: {video_src} (Camera ID: {PIPELINE_STATE['camera_id']})")
+        native_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        target_fps = min(30.0, max(24.0, native_fps))
+        target_frame_time = 1.0 / target_fps
+        print(f"[*] Stream active on: {video_src} (Camera ID: {PIPELINE_STATE['camera_id']} | Target: {target_fps:.1f} FPS)")
 
+        cam_fail_count = 0
         while PIPELINE_STATE["is_running"]:
+            t0 = time.perf_counter()
+
             # Check if user switched to another camera or video
             if str(PIPELINE_STATE["current_video"]) != str(video_src):
                 print(f"[*] Switching active source from {video_src} to {PIPELINE_STATE['current_video']}...")
+                if detector_instance is not None and hasattr(detector_instance, "tracker"):
+                    detector_instance.tracker.tracks.clear()
                 break
 
             ret, frame = cap.read()
             if not ret:
                 if is_cam:
-                    time.sleep(0.1)
-                    break
+                    cam_fail_count += 1
+                    time.sleep(0.05)
+                    if cam_fail_count >= 15:
+                        break
+                    continue
                 else:
                     # Loop video for continuous dashboard monitoring
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     continue
+            cam_fail_count = 0
+
+            # Standardize resolution for web streaming (max 1280px width)
+            # Eliminates processing millions of extra pixels from 4K/1080p feeds
+            h, w = frame.shape[:2]
+            if w > 1280:
+                scale = 1280.0 / w
+                frame = cv2.resize(frame, (1280, int(h * scale)))
 
             if detector_instance is not None:
-                annotated, _ = detector_instance.process_frame(frame)
+                try:
+                    annotated, _ = detector_instance.process_frame(frame)
+                except Exception as e:
+                    print(f"[!] Frame processing error (stream kept alive): {e}")
+                    annotated = frame
+            else:
+                annotated = frame
+
+            # Pre-encode JPEG once in worker thread to prevent redundant CPU cycles in streaming generator
+            ret, jpeg = cv2.imencode('.jpg', annotated, [cv2.IMWRITE_JPEG_QUALITY, 72])
+            if ret:
+                frame_bytes = jpeg.tobytes()
                 with lock:
                     latest_annotated_frame = annotated
-            else:
-                with lock:
-                    latest_annotated_frame = frame
+                    latest_jpeg_bytes = frame_bytes
 
-            # Regulate frame rate (~24-30 FPS)
-            time.sleep(0.035)
+            # Dynamic pacing: locks delivery to real-time 25-30 FPS instead of arbitrary hardcoded sleep
+            t_elapsed = time.perf_counter() - t0
+            sleep_time = target_frame_time - t_elapsed
+            if sleep_time > 0.002:
+                time.sleep(sleep_time)
+            elif not is_cam and t_elapsed > target_frame_time:
+                # Catch up to real-world time by skipping ahead so video never lags into slow motion
+                frames_to_skip = min(4, int(t_elapsed / target_frame_time))
+                for _ in range(frames_to_skip):
+                    cap.grab()
 
         cap.release()
         time.sleep(0.2)
 
 
 def generate_mjpeg():
-    global latest_annotated_frame
+    global latest_jpeg_bytes
     while True:
         with lock:
-            if latest_annotated_frame is None:
-                time.sleep(0.04)
-                continue
-            # Encode frame to JPEG
-            ret, jpeg = cv2.imencode('.jpg', latest_annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
-            if not ret:
-                continue
-            frame_bytes = jpeg.tobytes()
+            frame_bytes = latest_jpeg_bytes
+
+        if frame_bytes is None:
+            time.sleep(0.015)
+            continue
 
         yield (b'--frame\r\n'
                b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-        time.sleep(0.04)
+        time.sleep(0.020)  # High-refresh stream delivery (up to 50 FPS)
 
 
 @app.route('/')

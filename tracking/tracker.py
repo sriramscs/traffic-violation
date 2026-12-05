@@ -17,17 +17,22 @@ class TrackRecord:
         self.track_id = track_id
         self.cls_id = cls_id
         self.cls_name = cls_name
-        self.bbox = bbox  # [x1, y1, x2, y2]
+        self.bbox = [int(v) for v in bbox]  # [x1, y1, x2, y2]
+        self.raw_bbox = [int(v) for v in bbox]
         self.fps = fps
 
         self.first_seen = time.time()
         self.last_seen = time.time()
         self.total_frames = 1
 
-        # Centroid trajectory for speed and lane dynamics
-        cx = (bbox[0] + bbox[2]) // 2
-        cy = (bbox[1] + bbox[3]) // 2
+        # Centroid trajectory and bounding box area history
+        cx = (self.bbox[0] + self.bbox[2]) // 2
+        cy = (self.bbox[1] + self.bbox[3]) // 2
+        w = max(1, self.bbox[2] - self.bbox[0])
+        h = max(1, self.bbox[3] - self.bbox[1])
+        
         self.trajectory = deque([(cx, cy)], maxlen=fps * 2)
+        self.areas = deque([w * h], maxlen=fps * 2)
 
         # License Plate Association
         self.plate_number = "Searching Plate..."
@@ -39,13 +44,83 @@ class TrackRecord:
         self.logged_violations = set()  # Avoids duplicate CSV/evidence outputs
 
     def update_position(self, bbox):
-        self.bbox = bbox
+        """
+        Updates track position with Adaptive Exponential Moving Average (EMA) smoothing.
+        Eliminates bounding box jitter and delivers ultra-smooth visual motion like a high-end HUD.
+        """
+        self.raw_bbox = [int(v) for v in bbox]
+
+        # Calculate centroid displacement to adapt smoothing factor dynamically
+        curr_cx = (self.bbox[0] + self.bbox[2]) / 2.0
+        curr_cy = (self.bbox[1] + self.bbox[3]) / 2.0
+        new_cx = (bbox[0] + bbox[2]) / 2.0
+        new_cy = (bbox[1] + bbox[3]) / 2.0
+        dist = np.hypot(new_cx - curr_cx, new_cy - curr_cy)
+
+        # Adaptive factor:
+        # - Small movement (dist < 20px): alpha = 0.28 (ultra-smooth, zero jitter)
+        # - Moderate movement (dist < 60px): alpha = 0.45 (balanced smooth)
+        # - Fast/sudden turn (dist >= 60px): alpha = 0.70 (responsive, never lags)
+        if dist < 20:
+            alpha = 0.28
+        elif dist < 60:
+            alpha = 0.45
+        else:
+            alpha = 0.70
+
+        self.bbox = [
+            int(self.bbox[i] * (1.0 - alpha) + bbox[i] * alpha)
+            for i in range(4)
+        ]
         self.last_seen = time.time()
         self.total_frames += 1
 
-        cx = (bbox[0] + bbox[2]) // 2
-        cy = (bbox[1] + bbox[3]) // 2
+        cx = (self.bbox[0] + self.bbox[2]) // 2
+        cy = (self.bbox[1] + self.bbox[3]) // 2
+        w = max(1, self.bbox[2] - self.bbox[0])
+        h = max(1, self.bbox[3] - self.bbox[1])
+        
         self.trajectory.append((cx, cy))
+        self.areas.append(w * h)
+
+    def get_motion_direction(self, min_frames=5):
+        """
+        Computes motion dynamics relative to the traffic surveillance camera:
+        - 'approaching': Moving downward (increasing Y) or expanding in size -> Front view visible
+        - 'receding': Moving upward (decreasing Y) or shrinking in size -> Backside / Rear view
+        - 'stationary_or_lateral': Moving sideways or stationary
+        - 'unknown': Trajectory too short to determine reliably
+        """
+        if len(self.trajectory) < min_frames:
+            return 'unknown'
+
+        # Robust noise filtering: average earliest n points vs latest n points
+        n = max(1, min(4, len(self.trajectory) // 3))
+        start_y = float(np.mean([pt[1] for pt in list(self.trajectory)[:n]]))
+        curr_y = float(np.mean([pt[1] for pt in list(self.trajectory)[-n:]]))
+        dy = curr_y - start_y
+
+        start_area = float(np.mean(list(self.areas)[:n]))
+        curr_area = float(np.mean(list(self.areas)[-n:]))
+        d_area_ratio = (curr_area - start_area) / max(1.0, start_area)
+
+        # In standard overhead surveillance:
+        # Vehicles traveling toward camera move downward in frame and scale up
+        # Vehicles traveling away move upward towards the horizon and scale down
+        if dy > 6 or (dy >= 0 and d_area_ratio > 0.06):
+            return 'approaching'
+        elif dy < -6 or (dy <= 0 and d_area_ratio < -0.06):
+            return 'receding'
+        else:
+            return 'stationary_or_lateral'
+
+    def is_approaching(self, min_frames=5):
+        """True if the vehicle is confirmed to be traveling toward the camera (front visible)."""
+        return self.get_motion_direction(min_frames=min_frames) == 'approaching'
+
+    def is_receding(self, min_frames=5):
+        """True if the vehicle is traveling away from the camera (backside / rear visible)."""
+        return self.get_motion_direction(min_frames=min_frames) == 'receding'
 
     def update_plate(self, plate_text, conf=1.0):
         if plate_text and len(plate_text) >= 4:
@@ -67,25 +142,38 @@ class TrackRecord:
     def is_logged(self, violation_type):
         return violation_type in self.logged_violations
 
+    def has_violation(self, violation_type):
+        return (
+            violation_type in self.confirmed_violations
+            or self.violation_counts.get(violation_type, 0) > 0
+        )
+
     def mark_logged(self, violation_type):
         self.logged_violations.add(violation_type)
 
-    def check_sudden_lane_change(self, px_per_sec_thresh=140):
+    def check_sudden_lane_change(self, px_per_sec_thresh=260):
         """
         Computes horizontal lateral velocity dx/dt across trajectory.
+        Prevents normal straight or curved road travel from triggering false lane change violations.
         """
         if len(self.trajectory) < (self.fps // 2):
             return False
 
-        start_cx, _ = self.trajectory[0]
-        curr_cx, _ = self.trajectory[-1]
+        start_cx, start_cy = self.trajectory[0]
+        curr_cx, curr_cy = self.trajectory[-1]
         elapsed_sec = len(self.trajectory) / float(self.fps)
 
         if elapsed_sec <= 0:
             return False
 
-        dx_velocity = abs(curr_cx - start_cx) / elapsed_sec
-        return dx_velocity > px_per_sec_thresh
+        dx = abs(curr_cx - start_cx)
+        dy = abs(curr_cy - start_cy)
+        dx_velocity = dx / elapsed_sec
+
+        # Vehicle must move with high lateral velocity AND lateral motion must be
+        # dominant relative to longitudinal forward motion (swerve across lanes)
+        is_swerve = (dx_velocity > px_per_sec_thresh) and (dx > (dy * 0.70)) and (dx > 40)
+        return is_swerve
 
 
 class TrafficTrackerManager:

@@ -1,0 +1,10 @@
+# Tuned ByteTrack Configuration for Traffic Monitoring & Violation Detection
+# Optimized to prevent ID switching during momentary occlusions and eliminate ghost tracks
+
+tracker_type: bytetrack
+track_high_thresh: 0.45  # Minimum detection confidence for first-stage association
+track_low_thresh: 0.15   # Detection confidence for second-stage association (handles motion blur/shadows)
+new_track_thresh: 0.55   # Minimum confidence to initialize a new track (avoids false-positive detections)
+track_buffer: 60         # Number of frames to retain lost tracks (~2 seconds at 30 FPS)
+match_thresh: 0.75       # IoU matching threshold between detections and tracks
+fuse_score: True         # Fuses detection score with spatial similarity

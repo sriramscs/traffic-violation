@@ -20,6 +20,8 @@ def train_yolo(
     batch_size=16,
     imgsz=640,
     device=None,
+    patience=15,
+    workers=2,
     project="results/training",
     name="yolo11_traffic_violation"
 ):
@@ -56,6 +58,8 @@ def train_yolo(
             name=name,
             exist_ok=True,
             pretrained=True,
+            patience=patience,
+            workers=workers,
             amp=True,  # Automatic Mixed Precision
             plots=True,
             save=True,
@@ -74,15 +78,15 @@ def train_yolo(
         print("[*] Note: Ensure dataset images and annotations are placed in 'dataset/train' and 'dataset/valid'.")
 
 
-def validate_yolo(weights_path="yolo11n.pt", data_yaml="dataset/data.yaml"):
+def validate_yolo(weights_path="yolo11n.pt", data_yaml="dataset/data.yaml", split="val", imgsz=640, batch_size=16):
     """
-    Evaluates trained weights on validation split and prints mAP metrics.
+    Evaluates trained weights on the specified dataset split and prints mAP metrics.
     """
-    print(f"[*] Validating weights '{weights_path}' on '{data_yaml}'...")
+    print(f"[*] Validating weights '{weights_path}' on '{data_yaml}' (split={split})...")
     model = YOLO(weights_path)
-    metrics = model.val(data=data_yaml)
-    print(f"Validation mAP@0.5: {metrics.box.map50:.4f}")
-    print(f"Validation mAP@0.5:0.95: {metrics.box.map:.4f}")
+    metrics = model.val(data=data_yaml, split=split, imgsz=imgsz, batch=batch_size, plots=True)
+    print(f"Validation ({split}) mAP@0.5: {metrics.box.map50:.4f}")
+    print(f"Validation ({split}) mAP@0.5:0.95: {metrics.box.map:.4f}")
     return metrics
 
 
@@ -93,13 +97,24 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=50, help="Number of training epochs")
     parser.add_argument("--batch", type=int, default=16, help="Batch size")
     parser.add_argument("--imgsz", type=int, default=640, help="Input image resolution")
+    parser.add_argument("--patience", type=int, default=15, help="Early stopping patience")
+    parser.add_argument("--workers", type=int, default=2, help="Dataloader workers")
+    parser.add_argument("--project", default="results/training", help="Training output directory")
+    parser.add_argument("--name", default="yolo11_traffic_violation", help="Experiment run name")
     parser.add_argument("--device", default=None, help="Device ('0', 'cpu')")
+    parser.add_argument("--split", default="val", help="Evaluation split when --val-only is set (val/test)")
     parser.add_argument("--val-only", action="store_true", help="Run validation only")
 
     args = parser.parse_args()
 
     if args.val_only:
-        validate_yolo(weights_path=args.weights, data_yaml=args.data)
+        validate_yolo(
+            weights_path=args.weights,
+            data_yaml=args.data,
+            split=args.split,
+            imgsz=args.imgsz,
+            batch_size=args.batch
+        )
     else:
         train_yolo(
             data_yaml=args.data,
@@ -107,5 +122,9 @@ if __name__ == "__main__":
             epochs=args.epochs,
             batch_size=args.batch,
             imgsz=args.imgsz,
-            device=args.device
+            device=args.device,
+            patience=args.patience,
+            workers=args.workers,
+            project=args.project,
+            name=args.name
         )
